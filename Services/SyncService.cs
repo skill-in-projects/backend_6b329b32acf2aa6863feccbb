@@ -75,6 +75,8 @@ WHERE s.id = 1 AND c.id = 1", conn))
         }
 
         var pages = 0;
+        var nextPage = 1;
+        var skippedPages = new List<int>();
         var calls = 0;
         var refreshes = 0;
         var status = "succeeded";
@@ -86,13 +88,13 @@ WHERE s.id = 1 AND c.id = 1", conn))
                 if (_vendor.Outage)
                 {
                     status = "stopped";
-                    message = pages == 0
+                    message = nextPage == 1
                         ? "The vendor outage was on when the run started."
-                        : $"The vendor outage was switched on. The run stopped after page {pages}.";
+                        : $"The vendor outage was switched on. The run stopped after page {nextPage - 1}.";
                     break;
                 }
 
-                var page = pages + 1;
+                var page = nextPage;
                 var tryNo = 0;
                 var retries = 0;
                 var refreshedForPage = false;
@@ -154,11 +156,10 @@ WHERE s.id = 1 AND c.id = 1", conn))
 
                 if (answer.ResponseCode == 401)
                 {
-                    status = "failed";
-                    message = refreshedForPage
-                        ? $"The vendor refused page {page} right after a fresh token. The run stopped so a person can check it."
-                        : $"The login is not allowed to see page {page}. The run stopped so a person can check it.";
-                    break;
+                    // Still refused after a fresh token (or not allowed to see it): skip this page and carry on
+                    skippedPages.Add(page);
+                    nextPage++;
+                    continue;
                 }
 
                 if (answer.Items.Count == 0) break;
@@ -167,6 +168,7 @@ WHERE s.id = 1 AND c.id = 1", conn))
                     await CopyDocumentAsync(conn, item);
 
                 pages++;
+                nextPage++;
                 await ExecuteAsync(conn,
                     "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls, refreshes = @refreshes WHERE id = @id",
                     ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("id", runId));
@@ -178,6 +180,12 @@ WHERE s.id = 1 AND c.id = 1", conn))
         {
             status = "failed";
             message = "The vendor did not answer. The run stopped.";
+        }
+
+        if (status == "succeeded" && skippedPages.Count > 0)
+        {
+            status = "partial";
+            message = $"Copied {pages} pages. Skipped {(skippedPages.Count == 1 ? "page" : "pages")} {string.Join(", ", skippedPages)}, which the vendor refused.";
         }
 
         var finishedAt = DateTime.UtcNow;
