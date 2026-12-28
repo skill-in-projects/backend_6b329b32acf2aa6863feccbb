@@ -9,7 +9,7 @@ namespace Backend.Services;
 /// access token has expired or the login may not see a page. Access tokens are short-lived; a refresh token gets new ones.
 /// Each page takes a moment, like a real API, so a run can be stopped halfway.
 /// </summary>
-public class MockVendorApi
+public class MockVendorApi : IVendorApi
 {
     public const int PageSize = 4;
     public static readonly TimeSpan TokenLifetime = TimeSpan.FromSeconds(20);
@@ -23,6 +23,8 @@ public class MockVendorApi
     public MockVendorApi(AppDatabase db) => _db = db;
 
     public bool Outage => _outage;
+
+    public int? LastPage => null;
 
     public void SetOutage(bool outage) => _outage = outage;
 
@@ -60,8 +62,8 @@ public class MockVendorApi
         await cmd.ExecuteNonQueryAsync();
     }
 
-    // Pages start at 1. tryNo counts the tries at this page in the current run, starting at 1.
-    public async Task<PageAnswer> GetPageAsync(int page, int tryNo, string? accessToken)
+    // Pages start at 1. tryNo counts the tries at this page in the current run, starting at 1. waitedMs is only used by the Failure Lab's vendor.
+    public async Task<PageAnswer> GetPageAsync(int page, int tryNo, string? accessToken, int waitedMs)
     {
         await Task.Delay(PageDelay);
 

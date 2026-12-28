@@ -9,11 +9,14 @@ namespace Backend.Services;
 /// 1 second, up to 3 retries. A page answered with 401 because the access token expired gets a refresh and one more
 /// try. If the refresh is refused, the run needs a reconnect. A 401 right after a fresh token stops the run.
 /// Every try and refresh is recorded. Copying is an upsert, so reading a page twice changes nothing.
+/// The Failure Lab runs the same page loop against its own vendor and a scratch table, with the broken build switches applied.
 /// </summary>
 public class SyncService
 {
     public const int DailyCallQuota = 50;
     public const int MaxRetries = 3;
+    public const string LabTable = "public.lab_documents";
+    private const string TeamTable = "public.documents";
     private static readonly TimeSpan RetryWait = TimeSpan.FromSeconds(1);
 
     private readonly AppDatabase _db;
@@ -38,6 +41,13 @@ public class SyncService
         {
             _runLock.Release();
         }
+    }
+
+    // One pass of the job for the Failure Lab: the given vendor, the scratch table, nothing written to the runs list or the tries log
+    public async Task<JobResult> RunLabPassAsync(IVendorApi vendor, BuildSwitches switches, string? accessToken)
+    {
+        await using var conn = await _db.DataSource.OpenConnectionAsync();
+        return await RunPagesAsync(conn, vendor, null, accessToken, switches, LabTable);
     }
 
     private async Task<SyncRun> RunOnceAsync()
@@ -74,6 +84,20 @@ WHERE s.id = 1 AND c.id = 1", conn))
             }
         }
 
+        var job = await RunPagesAsync(conn, _vendor, runId, accessToken, BuildSwitches.Correct, TeamTable);
+
+        var finishedAt = DateTime.UtcNow;
+        await ExecuteAsync(conn,
+            "UPDATE public.sync_runs SET status = @status, finished_at = now(), pages_read = @pages, calls_used = @calls, refreshes = @refreshes, message = @message WHERE id = @id",
+            ("status", job.Status), ("pages", job.Pages), ("calls", job.Calls), ("refreshes", job.Refreshes), ("message", job.Message), ("id", runId));
+
+        return new SyncRun(runId, startedAt, finishedAt, job.Status, job.Pages, job.Calls, job.Message);
+    }
+
+    // The page loop shared by a sync run and a Failure Lab pass. runId is null for the lab, so nothing is recorded for it.
+    private static async Task<JobResult> RunPagesAsync(
+        NpgsqlConnection conn, IVendorApi vendor, long? runId, string? accessToken, BuildSwitches switches, string table)
+    {
         var pages = 0;
         var nextPage = 1;
         var skippedPages = new List<int>();
@@ -81,11 +105,15 @@ WHERE s.id = 1 AND c.id = 1", conn))
         var refreshes = 0;
         var status = "succeeded";
         var message = "All documents copied.";
+
+        // Broken build B retries every 100 ms, up to 10 times, and ignores Retry-After
+        var maxRetries = switches.BrokenB ? 10 : MaxRetries;
+        var retryWaitMs = switches.BrokenB ? 100 : (int)RetryWait.TotalMilliseconds;
         try
         {
             while (true)
             {
-                if (_vendor.Outage)
+                if (vendor.Outage)
                 {
                     status = "stopped";
                     message = nextPage == 1
@@ -97,25 +125,35 @@ WHERE s.id = 1 AND c.id = 1", conn))
                 var page = nextPage;
                 var tryNo = 0;
                 var retries = 0;
+                var waitedMs = 0;
                 var refreshedForPage = false;
                 var needsReconnect = false;
+                var endedByFault = false;
                 var lastCode = 0;
                 PageAnswer answer;
                 while (true)
                 {
                     tryNo++;
-                    var waitMs = lastCode == 429 ? (int)RetryWait.TotalMilliseconds : 0;
-                    if (waitMs > 0) await Task.Delay(RetryWait);
+                    var waitMs = lastCode == 429 ? retryWaitMs : 0;
+                    if (waitMs > 0) await Task.Delay(waitMs);
+                    waitedMs += waitMs;
 
                     calls++;
-                    answer = await _vendor.GetPageAsync(page, tryNo, accessToken);
+                    answer = await vendor.GetPageAsync(page, tryNo, accessToken, waitedMs);
                     await RecordTryAsync(conn, runId, page, tryNo, answer.ResponseCode, answer.ErrorCode, null, waitMs);
                     lastCode = answer.ResponseCode;
 
                     if (answer.ResponseCode == 429)
                     {
+                        // Broken build A: a 429 on the last page is taken as "no more pages"
+                        if (switches.BrokenA && page == vendor.LastPage)
+                        {
+                            endedByFault = true;
+                            break;
+                        }
+
                         retries++;
-                        if (retries > MaxRetries) break;
+                        if (retries > maxRetries) break;
                         continue;
                     }
 
@@ -124,7 +162,7 @@ WHERE s.id = 1 AND c.id = 1", conn))
                         refreshedForPage = true;
                         calls++;
                         refreshes++;
-                        var refreshed = await _vendor.RefreshAsync();
+                        var refreshed = await vendor.RefreshAsync();
                         if (refreshed.ResponseCode != 200)
                         {
                             await RecordTryAsync(conn, runId, page, tryNo, null, null, "refused", 0);
@@ -147,10 +185,12 @@ WHERE s.id = 1 AND c.id = 1", conn))
                     break;
                 }
 
+                if (endedByFault) break;
+
                 if (answer.ResponseCode == 429)
                 {
                     status = "failed";
-                    message = $"The vendor kept answering 429 (too many requests) on page {page}. The run failed after {MaxRetries} retries.";
+                    message = $"The vendor kept answering 429 (too many requests) on page {page}. The run failed after {maxRetries} retries.";
                     break;
                 }
 
@@ -165,13 +205,16 @@ WHERE s.id = 1 AND c.id = 1", conn))
                 if (answer.Items.Count == 0) break;
 
                 foreach (var item in answer.Items)
-                    await CopyDocumentAsync(conn, item);
+                    await CopyDocumentAsync(conn, item, table, switches.BrokenC);
 
                 pages++;
                 nextPage++;
-                await ExecuteAsync(conn,
-                    "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls, refreshes = @refreshes WHERE id = @id",
-                    ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("id", runId));
+                if (runId is long id)
+                {
+                    await ExecuteAsync(conn,
+                        "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls, refreshes = @refreshes WHERE id = @id",
+                        ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("id", id));
+                }
 
                 if (answer.Items.Count < MockVendorApi.PageSize) break;
             }
@@ -188,23 +231,21 @@ WHERE s.id = 1 AND c.id = 1", conn))
             message = $"Copied {pages} pages. Skipped {(skippedPages.Count == 1 ? "page" : "pages")} {string.Join(", ", skippedPages)}, which the vendor refused.";
         }
 
-        var finishedAt = DateTime.UtcNow;
-        await ExecuteAsync(conn,
-            "UPDATE public.sync_runs SET status = @status, finished_at = now(), pages_read = @pages, calls_used = @calls, refreshes = @refreshes, message = @message WHERE id = @id",
-            ("status", status), ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("message", message), ("id", runId));
-
-        return new SyncRun(runId, startedAt, finishedAt, status, pages, calls, message);
+        return new JobResult(status, message, pages, calls, refreshes);
     }
 
-    // Saves one try (or one refresh, with no response code), with the number of calls made today including this one
+    // Saves one try (or one refresh, with no response code), with the number of calls made today including this one.
+    // Nothing is saved when runId is null (the Failure Lab).
     private static async Task RecordTryAsync(
-        NpgsqlConnection conn, long runId, int page, int tryNo, int? responseCode, string? errorCode, string? refreshResult, int waitMs)
+        NpgsqlConnection conn, long? runId, int page, int tryNo, int? responseCode, string? errorCode, string? refreshResult, int waitMs)
     {
+        if (runId == null) return;
+
         await using var cmd = new NpgsqlCommand(@"
 INSERT INTO public.sync_tries (run_id, page, try_no, response_code, error_code, refresh_result, wait_ms, calls_today)
 VALUES (@runId, @page, @tryNo, @responseCode, @errorCode, @refreshResult, @waitMs,
         (SELECT COUNT(*) FROM public.sync_tries WHERE created_at >= date_trunc('day', now())) + 1)", conn);
-        cmd.Parameters.AddWithValue("runId", runId);
+        cmd.Parameters.AddWithValue("runId", runId.Value);
         cmd.Parameters.AddWithValue("page", page);
         cmd.Parameters.AddWithValue("tryNo", tryNo);
         cmd.Parameters.AddWithValue("responseCode", (object?)responseCode ?? DBNull.Value);
@@ -214,19 +255,34 @@ VALUES (@runId, @page, @tryNo, @responseCode, @errorCode, @refreshResult, @waitM
         await cmd.ExecuteNonQueryAsync();
     }
 
-    private static async Task CopyDocumentAsync(NpgsqlConnection conn, VendorDocument item)
+    // Copying is an upsert: a document the copy already has is updated, the others are inserted.
+    // Broken build C skips the update, so every copy adds a row.
+    private static async Task CopyDocumentAsync(NpgsqlConnection conn, VendorDocument item, string table, bool brokenC)
     {
-        await using var cmd = new NpgsqlCommand(@"
-INSERT INTO public.documents (vendor_document_id, kind, title, supplier, amount, synced_at)
-VALUES (@vendorId, @kind, @title, @supplier, @amount, now())
-ON CONFLICT (vendor_document_id) DO UPDATE
-SET kind = EXCLUDED.kind, title = EXCLUDED.title, supplier = EXCLUDED.supplier, amount = EXCLUDED.amount, synced_at = now()", conn);
+        if (!brokenC)
+        {
+            await using var update = new NpgsqlCommand($@"
+UPDATE {table}
+SET kind = @kind, title = @title, supplier = @supplier, amount = @amount, synced_at = now()
+WHERE vendor_document_id = @vendorId", conn);
+            AddCopyParameters(update, item);
+            if (await update.ExecuteNonQueryAsync() > 0) return;
+        }
+
+        await using var insert = new NpgsqlCommand($@"
+INSERT INTO {table} (vendor_document_id, kind, title, supplier, amount, synced_at)
+VALUES (@vendorId, @kind, @title, @supplier, @amount, now())", conn);
+        AddCopyParameters(insert, item);
+        await insert.ExecuteNonQueryAsync();
+    }
+
+    private static void AddCopyParameters(NpgsqlCommand cmd, VendorDocument item)
+    {
         cmd.Parameters.AddWithValue("vendorId", item.Id);
         cmd.Parameters.AddWithValue("kind", item.Kind);
         cmd.Parameters.AddWithValue("title", item.Title);
         cmd.Parameters.AddWithValue("supplier", item.Supplier);
         cmd.Parameters.AddWithValue("amount", item.Amount);
-        await cmd.ExecuteNonQueryAsync();
     }
 
     private static async Task ExecuteAsync(NpgsqlConnection conn, string sql, params (string Name, object Value)[] parameters)

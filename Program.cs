@@ -106,6 +106,7 @@ builder.Services.AddSingleton(sp => NpgsqlDataSource.Create(
 builder.Services.AddSingleton<Backend.Services.AppDatabase>();
 builder.Services.AddSingleton<Backend.Services.MockVendorApi>();
 builder.Services.AddSingleton<Backend.Services.SyncService>();
+builder.Services.AddSingleton<Backend.Services.FailureLabService>();
 
 // Configure URL for Railway deployment
 var port = Environment.GetEnvironmentVariable("PORT");
