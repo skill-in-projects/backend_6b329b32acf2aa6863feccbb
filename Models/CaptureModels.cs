@@ -15,9 +15,27 @@ public record VendorDocument(long Id, string Kind, string Title, string Supplier
 
 public record VendorDocumentInput(string Kind, string Title, string Supplier, decimal Amount);
 
-public record VendorState(bool Outage, List<VendorDocument> Documents);
+public record VendorState(bool Outage, int? RateLimitPage, int RateLimitTries, List<VendorDocument> Documents);
 
 public record OutageInput(bool Outage);
+
+// The page the vendor answers with 429 (too many requests), and how many answers in a row it gives for it in a run
+public record RateLimitInput(int? Page, int Tries);
+
+// What the vendor answered for one page: 200 with the documents, or 429 with none
+public record PageAnswer(int ResponseCode, List<VendorDocument> Items);
+
+// One try at one page inside a run
+public record SyncTry(
+    long Id,
+    int Page,
+    int TryNo,
+    int ResponseCode,
+    int WaitMs,
+    int CallsToday,
+    DateTime CreatedAt);
+
+public record RunsPage(int DailyQuota, int CallsToday, List<SyncRun> Runs);
 
 public record SyncRun(
     long Id,

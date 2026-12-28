@@ -5,10 +5,16 @@ namespace Backend.Services;
 
 /// <summary>
 /// One sync run: reads the vendor's documents page by page and copies them into the team's copy.
-/// Every run starts again from page 1. Copying is an upsert, so reading a page twice changes nothing.
+/// Every run starts again from page 1. A page the vendor answers with 429 (too many requests) is tried again
+/// after 1 second, up to 3 retries; if it still fails, the run fails. Every try is recorded.
+/// Copying is an upsert, so reading a page twice changes nothing.
 /// </summary>
 public class SyncService
 {
+    public const int DailyCallQuota = 50;
+    public const int MaxRetries = 3;
+    private static readonly TimeSpan RetryWait = TimeSpan.FromSeconds(1);
+
     private readonly AppDatabase _db;
     private readonly MockVendorApi _vendor;
     private readonly SemaphoreSlim _runLock = new(1, 1);
@@ -47,9 +53,16 @@ public class SyncService
         await using (var cmd = new NpgsqlCommand("INSERT INTO public.sync_runs (status) VALUES ('running') RETURNING id", conn))
             runId = (long)(await cmd.ExecuteScalarAsync())!;
 
-        // The outage switch is read once when the run starts; the switch keeps this value up to date after that
-        await using (var cmd = new NpgsqlCommand("SELECT outage FROM public.vendor_settings WHERE id = 1", conn))
-            _vendor.SetOutage((bool)(await cmd.ExecuteScalarAsync() ?? false));
+        // The vendor settings are read once when the run starts; the vendor panel keeps them up to date after that
+        await using (var cmd = new NpgsqlCommand("SELECT outage, rate_limit_page, rate_limit_tries FROM public.vendor_settings WHERE id = 1", conn))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            if (await reader.ReadAsync())
+            {
+                _vendor.SetOutage(reader.GetBoolean(0));
+                _vendor.SetRateLimit(reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetInt32(2));
+            }
+        }
 
         var pages = 0;
         var calls = 0;
@@ -68,11 +81,33 @@ public class SyncService
                     break;
                 }
 
-                calls++;
-                var items = await _vendor.GetPageAsync(pages + 1);
-                if (items.Count == 0) break;
+                var page = pages + 1;
+                var tryNo = 0;
+                PageAnswer answer;
+                while (true)
+                {
+                    tryNo++;
+                    var waitMs = tryNo == 1 ? 0 : (int)RetryWait.TotalMilliseconds;
+                    if (tryNo > 1) await Task.Delay(RetryWait);
 
-                foreach (var item in items)
+                    calls++;
+                    answer = await _vendor.GetPageAsync(page, tryNo);
+                    await RecordTryAsync(conn, runId, page, tryNo, answer.ResponseCode, waitMs);
+
+                    if (answer.ResponseCode != 429) break;
+                    if (tryNo > MaxRetries) break;
+                }
+
+                if (answer.ResponseCode == 429)
+                {
+                    status = "failed";
+                    message = $"The vendor kept answering 429 (too many requests) on page {page}. The run failed after {MaxRetries} retries.";
+                    break;
+                }
+
+                if (answer.Items.Count == 0) break;
+
+                foreach (var item in answer.Items)
                     await CopyDocumentAsync(conn, item);
 
                 pages++;
@@ -80,7 +115,7 @@ public class SyncService
                     "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls WHERE id = @id",
                     ("pages", pages), ("calls", calls), ("id", runId));
 
-                if (items.Count < MockVendorApi.PageSize) break;
+                if (answer.Items.Count < MockVendorApi.PageSize) break;
             }
         }
         catch (Exception ex) when (ex is not NpgsqlException)
@@ -95,6 +130,21 @@ public class SyncService
             ("status", status), ("pages", pages), ("calls", calls), ("message", message), ("id", runId));
 
         return new SyncRun(runId, startedAt, finishedAt, status, pages, calls, message);
+    }
+
+    // Saves one try, with the number of calls made today including this one
+    private static async Task RecordTryAsync(NpgsqlConnection conn, long runId, int page, int tryNo, int responseCode, int waitMs)
+    {
+        await using var cmd = new NpgsqlCommand(@"
+INSERT INTO public.sync_tries (run_id, page, try_no, response_code, wait_ms, calls_today)
+VALUES (@runId, @page, @tryNo, @responseCode, @waitMs,
+        (SELECT COUNT(*) FROM public.sync_tries WHERE created_at >= date_trunc('day', now())) + 1)", conn);
+        cmd.Parameters.AddWithValue("runId", runId);
+        cmd.Parameters.AddWithValue("page", page);
+        cmd.Parameters.AddWithValue("tryNo", tryNo);
+        cmd.Parameters.AddWithValue("responseCode", responseCode);
+        cmd.Parameters.AddWithValue("waitMs", waitMs);
+        await cmd.ExecuteNonQueryAsync();
     }
 
     private static async Task CopyDocumentAsync(NpgsqlConnection conn, VendorDocument item)

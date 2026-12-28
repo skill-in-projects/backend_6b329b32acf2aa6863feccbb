@@ -4,8 +4,9 @@ using Npgsql;
 namespace Backend.Services;
 
 /// <summary>
-/// A stand-in for the document vendor's API. It serves the vendor's documents a page at a time and can be switched
-/// into an outage. Each page takes a moment, like a real API, so a run can be stopped halfway.
+/// A stand-in for the document vendor's API. It serves the vendor's documents a page at a time, can be switched
+/// into an outage, and can answer "429 too many requests" for one page a set number of times.
+/// Each page takes a moment, like a real API, so a run can be stopped halfway.
 /// </summary>
 public class MockVendorApi
 {
@@ -14,6 +15,7 @@ public class MockVendorApi
 
     private readonly AppDatabase _db;
     private volatile bool _outage;
+    private volatile RateLimit _rateLimit = new(null, 0);
 
     public MockVendorApi(AppDatabase db) => _db = db;
 
@@ -21,9 +23,15 @@ public class MockVendorApi
 
     public void SetOutage(bool outage) => _outage = outage;
 
-    // Pages start at 1. An empty list means there are no more pages.
-    public async Task<List<VendorDocument>> GetPageAsync(int page)
+    public void SetRateLimit(int? page, int tries) => _rateLimit = new RateLimit(page, tries);
+
+    // Pages start at 1. tryNo counts the tries at this page in the current run, starting at 1.
+    public async Task<PageAnswer> GetPageAsync(int page, int tryNo)
     {
+        var rateLimit = _rateLimit;
+        if (rateLimit.Page == page && tryNo <= rateLimit.Tries)
+            return new PageAnswer(429, new List<VendorDocument>());
+
         await Task.Delay(PageDelay);
 
         await using var conn = await _db.DataSource.OpenConnectionAsync();
@@ -42,6 +50,8 @@ LIMIT @size OFFSET @offset", conn);
                 reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
                 reader.GetString(3), reader.GetDecimal(4), reader.GetDateTime(5)));
 
-        return items;
+        return new PageAnswer(200, items);
     }
+
+    private sealed record RateLimit(int? Page, int Tries);
 }

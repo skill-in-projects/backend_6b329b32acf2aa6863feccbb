@@ -28,8 +28,16 @@ public class VendorController : ControllerBase
         await using var conn = await _db.DataSource.OpenConnectionAsync();
 
         bool outage;
-        await using (var cmd = new NpgsqlCommand("SELECT outage FROM public.vendor_settings WHERE id = 1", conn))
-            outage = (bool)(await cmd.ExecuteScalarAsync() ?? false);
+        int? rateLimitPage;
+        int rateLimitTries;
+        await using (var cmd = new NpgsqlCommand("SELECT outage, rate_limit_page, rate_limit_tries FROM public.vendor_settings WHERE id = 1", conn))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            await reader.ReadAsync();
+            outage = reader.GetBoolean(0);
+            rateLimitPage = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+            rateLimitTries = reader.GetInt32(2);
+        }
 
         var documents = new List<VendorDocument>();
         await using (var cmd = new NpgsqlCommand(
@@ -38,7 +46,29 @@ public class VendorController : ControllerBase
             while (await reader.ReadAsync())
                 documents.Add(ReadDocument(reader));
 
-        return new VendorState(outage, documents);
+        return new VendorState(outage, rateLimitPage, rateLimitTries, documents);
+    }
+
+    // Which page the vendor answers with 429, and how many answers in a row it gives (empty page = none)
+    [HttpPut("rate-limit")]
+    public async Task<IActionResult> SetRateLimit([FromBody] RateLimitInput input)
+    {
+        if (input.Page is < 1)
+            return BadRequest(new { error = "The page must be 1 or more." });
+        if (input.Tries is < 0 or > 5)
+            return BadRequest(new { error = "Choose between 0 and 5 answers." });
+
+        await _db.EnsureSchemaAsync();
+
+        await using var conn = await _db.DataSource.OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand(
+            "UPDATE public.vendor_settings SET rate_limit_page = @page, rate_limit_tries = @tries WHERE id = 1", conn);
+        cmd.Parameters.AddWithValue("page", (object?)input.Page ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("tries", input.Tries);
+        await cmd.ExecuteNonQueryAsync();
+
+        _vendor.SetRateLimit(input.Page, input.Tries);
+        return Ok(new { page = input.Page, tries = input.Tries });
     }
 
     [HttpPut("outage")]

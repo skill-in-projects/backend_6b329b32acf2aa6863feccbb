@@ -114,7 +114,21 @@ CREATE TABLE IF NOT EXISTS public.vendor_settings (
     id int PRIMARY KEY CHECK (id = 1),
     outage boolean NOT NULL DEFAULT false
 );
+ALTER TABLE public.vendor_settings ADD COLUMN IF NOT EXISTS rate_limit_page int NULL;
+ALTER TABLE public.vendor_settings ADD COLUMN IF NOT EXISTS rate_limit_tries int NOT NULL DEFAULT 0;
 INSERT INTO public.vendor_settings (id, outage) VALUES (1, false) ON CONFLICT (id) DO NOTHING;
+CREATE TABLE IF NOT EXISTS public.sync_tries (
+    id bigserial PRIMARY KEY,
+    run_id bigint NOT NULL REFERENCES public.sync_runs (id),
+    page int NOT NULL,
+    try_no int NOT NULL,
+    response_code int NOT NULL,
+    wait_ms int NOT NULL DEFAULT 0,
+    calls_today int NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sync_tries_run_id_idx ON public.sync_tries (run_id);
+CREATE INDEX IF NOT EXISTS sync_tries_created_at_idx ON public.sync_tries (created_at);
 ";
 
     private const string SampleRunsSql = @"
