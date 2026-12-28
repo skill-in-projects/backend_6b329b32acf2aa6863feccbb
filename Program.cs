@@ -1,3 +1,5 @@
+using Npgsql;
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container
@@ -98,6 +100,11 @@ if (!string.IsNullOrEmpty(rawConnectionString))
     builder.Configuration["ConnectionStrings:DefaultConnection"] = connectionString;
 }
 
+// One shared database pool for the app's controllers
+builder.Services.AddSingleton(sp => NpgsqlDataSource.Create(
+    sp.GetRequiredService<IConfiguration>().GetConnectionString("DefaultConnection")!));
+builder.Services.AddSingleton<Backend.Services.AppDatabase>();
+
 // Configure URL for Railway deployment
 var port = Environment.GetEnvironmentVariable("PORT");
 var url = string.IsNullOrEmpty(port) ? "http://0.0.0.0:8080" : $"http://0.0.0.0:{port}";
@@ -108,6 +115,7 @@ var app = builder.Build();
 // Add global exception handler middleware FIRST (before other middleware)
 // This ensures it catches all exceptions in the pipeline
 app.UseMiddleware<Backend.Middleware.GlobalExceptionHandlerMiddleware>();
+app.UseMiddleware<Backend.Middleware.DatabaseRestingMiddleware>();
 app.UseMiddleware<Backend.Middleware.ReadOnlyDatabaseMiddleware>();
 
 // Enable Swagger in all environments (including production)
