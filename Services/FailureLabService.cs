@@ -104,10 +104,13 @@ public class FailureLabService
         var lines = new List<string>();
         var calls = 0;
         JobResult? last = null;
+        var startPage = 1;
         for (var i = 0; i < scenario.Runs.Length; i++)
         {
             var vendor = new LabVendor(_dataSource, scenario.Runs[i]);
-            last = await _sync.RunLabPassAsync(vendor, switches, vendor.CurrentToken);
+            last = await _sync.RunLabPassAsync(vendor, switches, vendor.CurrentToken, startPage);
+            // A run that stopped continues from its last saved page in the next run
+            startPage = last.Status is "stopped" or "failed" ? last.LastPage + 1 : 1;
             calls += last.Calls;
             lines.Add($"Run {i + 1}: {last.Status}. {last.Message}");
         }

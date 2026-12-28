@@ -19,7 +19,7 @@ public record BuildSwitches(bool BrokenA, bool BrokenB, bool BrokenC)
 }
 
 // What one pass of the sync job ended with
-public record JobResult(string Status, string Message, int Pages, int Calls, int Refreshes);
+public record JobResult(string Status, string Message, int Pages, int Calls, int Refreshes, int LastPage);
 
 // One scenario's outcome: pass or fail, with the checks behind it
 public record LabResult(

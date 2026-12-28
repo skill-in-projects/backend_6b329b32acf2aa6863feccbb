@@ -5,8 +5,8 @@ namespace Backend.Services;
 
 /// <summary>
 /// One sync run: reads the vendor's documents page by page and copies them into the team's copy.
-/// Every run starts again from page 1. A page the vendor answers with 429 (too many requests) is tried again after
-/// 1 second, up to 3 retries. A page answered with 401 because the access token expired gets a refresh and one more
+/// A run that stopped or failed partway is continued by the next run from its last saved page. A page the vendor
+/// answers with 429 (too many requests) is tried again after 1, 2 and then 4 seconds (backoff), up to 3 retries. A page answered with 401 because the access token expired gets a refresh and one more
 /// try. If the refresh is refused, the run needs a reconnect. A 401 right after a fresh token stops the run.
 /// Every try and refresh is recorded. Copying is an upsert, so reading a page twice changes nothing.
 /// The Failure Lab runs the same page loop against its own vendor and a scratch table, with the broken build switches applied.
@@ -44,11 +44,26 @@ public class SyncService
     }
 
     // One pass of the job for the Failure Lab: the given vendor, the scratch table, nothing written to the runs list or the tries log
-    public async Task<JobResult> RunLabPassAsync(IVendorApi vendor, BuildSwitches switches, string? accessToken)
+    public async Task<JobResult> RunLabPassAsync(IVendorApi vendor, BuildSwitches switches, string? accessToken, int startPage)
     {
         await using var conn = await _db.DataSource.OpenConnectionAsync();
-        return await RunPagesAsync(conn, vendor, null, accessToken, switches, LabTable);
+        return await RunPagesAsync(conn, vendor, null, accessToken, switches, LabTable, startPage);
     }
+
+    // After a run that stopped or failed partway, the next run continues from the last page that run saved
+    private static async Task<int> ResumePageAsync(NpgsqlConnection conn)
+    {
+        await using var cmd = new NpgsqlCommand("SELECT status, last_page FROM public.sync_runs ORDER BY id DESC LIMIT 1", conn);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        if (!await reader.ReadAsync()) return 1;
+
+        var unfinished = reader.GetString(0) is "stopped" or "failed";
+        return unfinished ? reader.GetInt32(1) + 1 : 1;
+    }
+
+    // Waits 1 s after the first refused try, then 2 s, then 4 s. Broken build B waits 100 ms every time.
+    private static int RetryDelayMs(BuildSwitches switches, int retries) =>
+        switches.BrokenB ? 100 : (int)RetryWait.TotalMilliseconds << (retries - 1);
 
     private async Task<SyncRun> RunOnceAsync()
     {
@@ -59,10 +74,15 @@ public class SyncService
         await ExecuteAsync(conn,
             "UPDATE public.sync_runs SET status = 'failed', finished_at = now(), message = 'The run was cut off before it finished.' WHERE status = 'running'");
 
+        var startPage = await ResumePageAsync(conn);
+
         var startedAt = DateTime.UtcNow;
         long runId;
-        await using (var cmd = new NpgsqlCommand("INSERT INTO public.sync_runs (status) VALUES ('running') RETURNING id", conn))
+        await using (var cmd = new NpgsqlCommand("INSERT INTO public.sync_runs (status, last_page) VALUES ('running', @lastPage) RETURNING id", conn))
+        {
+            cmd.Parameters.AddWithValue("lastPage", startPage - 1);
             runId = (long)(await cmd.ExecuteScalarAsync())!;
+        }
 
         // The vendor settings and the login are read once when the run starts; the vendor panel keeps them up to date after that
         string? accessToken = null;
@@ -84,31 +104,32 @@ WHERE s.id = 1 AND c.id = 1", conn))
             }
         }
 
-        var job = await RunPagesAsync(conn, _vendor, runId, accessToken, BuildSwitches.Correct, TeamTable);
+        var job = await RunPagesAsync(conn, _vendor, runId, accessToken, BuildSwitches.Correct, TeamTable, startPage);
+        var message = startPage > 1 ? $"Continued from page {startPage}. {job.Message}" : job.Message;
 
         var finishedAt = DateTime.UtcNow;
         await ExecuteAsync(conn,
             "UPDATE public.sync_runs SET status = @status, finished_at = now(), pages_read = @pages, calls_used = @calls, refreshes = @refreshes, message = @message WHERE id = @id",
-            ("status", job.Status), ("pages", job.Pages), ("calls", job.Calls), ("refreshes", job.Refreshes), ("message", job.Message), ("id", runId));
+            ("status", job.Status), ("pages", job.Pages), ("calls", job.Calls), ("refreshes", job.Refreshes), ("message", message), ("id", runId));
 
-        return new SyncRun(runId, startedAt, finishedAt, job.Status, job.Pages, job.Calls, job.Message);
+        return new SyncRun(runId, startedAt, finishedAt, job.Status, job.Pages, job.Calls, message);
     }
 
     // The page loop shared by a sync run and a Failure Lab pass. runId is null for the lab, so nothing is recorded for it.
     private static async Task<JobResult> RunPagesAsync(
-        NpgsqlConnection conn, IVendorApi vendor, long? runId, string? accessToken, BuildSwitches switches, string table)
+        NpgsqlConnection conn, IVendorApi vendor, long? runId, string? accessToken, BuildSwitches switches, string table, int startPage)
     {
         var pages = 0;
-        var nextPage = 1;
+        var nextPage = startPage;
+        var checkpoint = startPage - 1;
         var skippedPages = new List<int>();
         var calls = 0;
         var refreshes = 0;
         var status = "succeeded";
         var message = "All documents copied.";
 
-        // Broken build B retries every 100 ms, up to 10 times, and ignores Retry-After
+        // Broken build B retries up to 10 times, and ignores the backoff
         var maxRetries = switches.BrokenB ? 10 : MaxRetries;
-        var retryWaitMs = switches.BrokenB ? 100 : (int)RetryWait.TotalMilliseconds;
         try
         {
             while (true)
@@ -116,7 +137,7 @@ WHERE s.id = 1 AND c.id = 1", conn))
                 if (vendor.Outage)
                 {
                     status = "stopped";
-                    message = nextPage == 1
+                    message = nextPage == startPage
                         ? "The vendor outage was on when the run started."
                         : $"The vendor outage was switched on. The run stopped after page {nextPage - 1}.";
                     break;
@@ -134,7 +155,7 @@ WHERE s.id = 1 AND c.id = 1", conn))
                 while (true)
                 {
                     tryNo++;
-                    var waitMs = lastCode == 429 ? retryWaitMs : 0;
+                    var waitMs = lastCode == 429 ? RetryDelayMs(switches, retries) : 0;
                     if (waitMs > 0) await Task.Delay(waitMs);
                     waitedMs += waitMs;
 
@@ -209,11 +230,13 @@ WHERE s.id = 1 AND c.id = 1", conn))
 
                 pages++;
                 nextPage++;
+                checkpoint = page;
                 if (runId is long id)
                 {
+                    // The checkpoint: a stopped or failed run continues from this page next time
                     await ExecuteAsync(conn,
-                        "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls, refreshes = @refreshes WHERE id = @id",
-                        ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("id", id));
+                        "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls, refreshes = @refreshes, last_page = @lastPage WHERE id = @id",
+                        ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("lastPage", checkpoint), ("id", id));
                 }
 
                 if (answer.Items.Count < MockVendorApi.PageSize) break;
@@ -231,7 +254,7 @@ WHERE s.id = 1 AND c.id = 1", conn))
             message = $"Copied {pages} pages. Skipped {(skippedPages.Count == 1 ? "page" : "pages")} {string.Join(", ", skippedPages)}, which the vendor refused.";
         }
 
-        return new JobResult(status, message, pages, calls, refreshes);
+        return new JobResult(status, message, pages, calls, refreshes, checkpoint);
     }
 
     // Saves one try (or one refresh, with no response code), with the number of calls made today including this one.

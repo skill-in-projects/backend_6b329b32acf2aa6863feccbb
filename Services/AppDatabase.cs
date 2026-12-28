@@ -133,6 +133,7 @@ ALTER TABLE public.sync_tries ALTER COLUMN response_code DROP NOT NULL;
 ALTER TABLE public.sync_tries ADD COLUMN IF NOT EXISTS error_code text NULL;
 ALTER TABLE public.sync_tries ADD COLUMN IF NOT EXISTS refresh_result text NULL;
 ALTER TABLE public.sync_runs ADD COLUMN IF NOT EXISTS refreshes int NOT NULL DEFAULT 0;
+ALTER TABLE public.sync_runs ADD COLUMN IF NOT EXISTS last_page int NOT NULL DEFAULT 0;
 ALTER TABLE public.vendor_settings ADD COLUMN IF NOT EXISTS denied_page int NULL;
 CREATE TABLE IF NOT EXISTS public.vendor_connection (
     id int PRIMARY KEY CHECK (id = 1),
