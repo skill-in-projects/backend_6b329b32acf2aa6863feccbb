@@ -11,7 +11,13 @@ public class VendorController : ControllerBase
 {
     private readonly AppDatabase _db;
 
-    public VendorController(AppDatabase db) => _db = db;
+    private readonly MockVendorApi _vendor;
+
+    public VendorController(AppDatabase db, MockVendorApi vendor)
+    {
+        _db = db;
+        _vendor = vendor;
+    }
 
     // The outage switch and the vendor's documents
     [HttpGet]
@@ -45,6 +51,8 @@ public class VendorController : ControllerBase
         cmd.Parameters.AddWithValue("outage", input.Outage);
         await cmd.ExecuteNonQueryAsync();
 
+        // A run that is going now sees the switch straight away
+        _vendor.SetOutage(input.Outage);
         return Ok(new { outage = input.Outage });
     }
 

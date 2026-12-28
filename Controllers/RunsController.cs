@@ -11,7 +11,24 @@ public class RunsController : ControllerBase
 {
     private readonly AppDatabase _db;
 
-    public RunsController(AppDatabase db) => _db = db;
+    private readonly SyncService _sync;
+
+    public RunsController(AppDatabase db, SyncService sync)
+    {
+        _db = db;
+        _sync = sync;
+    }
+
+    // Starts a sync run now. The answer comes when the run has finished or stopped.
+    [HttpPost("sync")]
+    public async Task<IActionResult> Sync()
+    {
+        var run = await _sync.RunAsync();
+        if (run == null)
+            return Conflict(new { error = "A sync is already running. Wait for it to finish." });
+
+        return Ok(run);
+    }
 
     // The latest 20 sync runs, newest first
     [HttpGet]

@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS public.documents (
     amount numeric(12,2) NOT NULL DEFAULT 0,
     synced_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX IF NOT EXISTS documents_vendor_document_id_key ON public.documents (vendor_document_id);
 CREATE TABLE IF NOT EXISTS public.sync_runs (
     id bigserial PRIMARY KEY,
     started_at timestamptz NOT NULL DEFAULT now(),
