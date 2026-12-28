@@ -129,6 +129,19 @@ CREATE TABLE IF NOT EXISTS public.sync_tries (
 );
 CREATE INDEX IF NOT EXISTS sync_tries_run_id_idx ON public.sync_tries (run_id);
 CREATE INDEX IF NOT EXISTS sync_tries_created_at_idx ON public.sync_tries (created_at);
+ALTER TABLE public.sync_tries ALTER COLUMN response_code DROP NOT NULL;
+ALTER TABLE public.sync_tries ADD COLUMN IF NOT EXISTS error_code text NULL;
+ALTER TABLE public.sync_tries ADD COLUMN IF NOT EXISTS refresh_result text NULL;
+ALTER TABLE public.sync_runs ADD COLUMN IF NOT EXISTS refreshes int NOT NULL DEFAULT 0;
+ALTER TABLE public.vendor_settings ADD COLUMN IF NOT EXISTS denied_page int NULL;
+CREATE TABLE IF NOT EXISTS public.vendor_connection (
+    id int PRIMARY KEY CHECK (id = 1),
+    access_token text NULL,
+    access_expires_at timestamptz NULL,
+    refresh_token text NOT NULL,
+    refresh_revoked boolean NOT NULL DEFAULT false
+);
+INSERT INTO public.vendor_connection (id, refresh_token) VALUES (1, 'refresh-' || gen_random_uuid()::text) ON CONFLICT (id) DO NOTHING;
 ";
 
     private const string SampleRunsSql = @"

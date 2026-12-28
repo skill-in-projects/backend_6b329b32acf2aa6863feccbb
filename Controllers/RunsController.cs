@@ -59,7 +59,7 @@ LIMIT 20", conn))
 
         await using var conn = await _db.DataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand(@"
-SELECT id, page, try_no, response_code, wait_ms, calls_today, created_at
+SELECT id, page, try_no, response_code, error_code, refresh_result, wait_ms, calls_today, created_at
 FROM public.sync_tries
 WHERE run_id = @id
 ORDER BY id", conn);
@@ -72,10 +72,12 @@ ORDER BY id", conn);
                 reader.GetInt64(0),
                 reader.GetInt32(1),
                 reader.GetInt32(2),
-                reader.GetInt32(3),
-                reader.GetInt32(4),
-                reader.GetInt32(5),
-                reader.GetDateTime(6)));
+                reader.IsDBNull(3) ? null : reader.GetInt32(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.GetInt32(6),
+                reader.GetInt32(7),
+                reader.GetDateTime(8)));
 
         return tries;
     }

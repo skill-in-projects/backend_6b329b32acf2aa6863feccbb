@@ -30,13 +30,20 @@ public class VendorController : ControllerBase
         bool outage;
         int? rateLimitPage;
         int rateLimitTries;
-        await using (var cmd = new NpgsqlCommand("SELECT outage, rate_limit_page, rate_limit_tries FROM public.vendor_settings WHERE id = 1", conn))
+        int? deniedPage;
+        bool refreshRevoked;
+        await using (var cmd = new NpgsqlCommand(@"
+SELECT s.outage, s.rate_limit_page, s.rate_limit_tries, s.denied_page, c.refresh_revoked
+FROM public.vendor_settings s, public.vendor_connection c
+WHERE s.id = 1 AND c.id = 1", conn))
         await using (var reader = await cmd.ExecuteReaderAsync())
         {
             await reader.ReadAsync();
             outage = reader.GetBoolean(0);
             rateLimitPage = reader.IsDBNull(1) ? null : reader.GetInt32(1);
             rateLimitTries = reader.GetInt32(2);
+            deniedPage = reader.IsDBNull(3) ? null : reader.GetInt32(3);
+            refreshRevoked = reader.GetBoolean(4);
         }
 
         var documents = new List<VendorDocument>();
@@ -46,7 +53,28 @@ public class VendorController : ControllerBase
             while (await reader.ReadAsync())
                 documents.Add(ReadDocument(reader));
 
-        return new VendorState(outage, rateLimitPage, rateLimitTries, documents);
+        return new VendorState(outage, rateLimitPage, rateLimitTries, deniedPage, refreshRevoked, documents);
+    }
+
+    // Whether the vendor has revoked the refresh token, and which page this login may not see (empty page = none)
+    [HttpPut("login")]
+    public async Task<IActionResult> SetLogin([FromBody] LoginInput input)
+    {
+        if (input.DeniedPage is < 1)
+            return BadRequest(new { error = "The page must be 1 or more." });
+
+        await _db.EnsureSchemaAsync();
+
+        await using (var conn = await _db.DataSource.OpenConnectionAsync())
+        await using (var cmd = new NpgsqlCommand("UPDATE public.vendor_settings SET denied_page = @deniedPage WHERE id = 1", conn))
+        {
+            cmd.Parameters.AddWithValue("deniedPage", (object?)input.DeniedPage ?? DBNull.Value);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await _vendor.SetRefreshRevokedAsync(input.RefreshRevoked);
+        _vendor.SetLoginAccess(input.DeniedPage);
+        return Ok(new { refreshRevoked = input.RefreshRevoked, deniedPage = input.DeniedPage });
     }
 
     // Which page the vendor answers with 429, and how many answers in a row it gives (empty page = none)

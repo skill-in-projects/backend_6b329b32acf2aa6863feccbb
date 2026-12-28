@@ -5,9 +5,10 @@ namespace Backend.Services;
 
 /// <summary>
 /// One sync run: reads the vendor's documents page by page and copies them into the team's copy.
-/// Every run starts again from page 1. A page the vendor answers with 429 (too many requests) is tried again
-/// after 1 second, up to 3 retries; if it still fails, the run fails. Every try is recorded.
-/// Copying is an upsert, so reading a page twice changes nothing.
+/// Every run starts again from page 1. A page the vendor answers with 429 (too many requests) is tried again after
+/// 1 second, up to 3 retries. A page answered with 401 because the access token expired gets a refresh and one more
+/// try. If the refresh is refused, the run needs a reconnect. A 401 right after a fresh token stops the run.
+/// Every try and refresh is recorded. Copying is an upsert, so reading a page twice changes nothing.
 /// </summary>
 public class SyncService
 {
@@ -53,19 +54,29 @@ public class SyncService
         await using (var cmd = new NpgsqlCommand("INSERT INTO public.sync_runs (status) VALUES ('running') RETURNING id", conn))
             runId = (long)(await cmd.ExecuteScalarAsync())!;
 
-        // The vendor settings are read once when the run starts; the vendor panel keeps them up to date after that
-        await using (var cmd = new NpgsqlCommand("SELECT outage, rate_limit_page, rate_limit_tries FROM public.vendor_settings WHERE id = 1", conn))
+        // The vendor settings and the login are read once when the run starts; the vendor panel keeps them up to date after that
+        string? accessToken = null;
+        await using (var cmd = new NpgsqlCommand(@"
+SELECT s.outage, s.rate_limit_page, s.rate_limit_tries, s.denied_page, c.access_token, c.access_expires_at
+FROM public.vendor_settings s, public.vendor_connection c
+WHERE s.id = 1 AND c.id = 1", conn))
         await using (var reader = await cmd.ExecuteReaderAsync())
         {
             if (await reader.ReadAsync())
             {
                 _vendor.SetOutage(reader.GetBoolean(0));
                 _vendor.SetRateLimit(reader.IsDBNull(1) ? null : reader.GetInt32(1), reader.GetInt32(2));
+                _vendor.SetLoginAccess(reader.IsDBNull(3) ? null : reader.GetInt32(3));
+
+                // An access token that has not expired yet is used as it is
+                if (!reader.IsDBNull(5) && reader.GetDateTime(5) > DateTime.UtcNow)
+                    accessToken = reader.GetString(4);
             }
         }
 
         var pages = 0;
         var calls = 0;
+        var refreshes = 0;
         var status = "succeeded";
         var message = "All documents copied.";
         try
@@ -83,25 +94,70 @@ public class SyncService
 
                 var page = pages + 1;
                 var tryNo = 0;
+                var retries = 0;
+                var refreshedForPage = false;
+                var needsReconnect = false;
+                var lastCode = 0;
                 PageAnswer answer;
                 while (true)
                 {
                     tryNo++;
-                    var waitMs = tryNo == 1 ? 0 : (int)RetryWait.TotalMilliseconds;
-                    if (tryNo > 1) await Task.Delay(RetryWait);
+                    var waitMs = lastCode == 429 ? (int)RetryWait.TotalMilliseconds : 0;
+                    if (waitMs > 0) await Task.Delay(RetryWait);
 
                     calls++;
-                    answer = await _vendor.GetPageAsync(page, tryNo);
-                    await RecordTryAsync(conn, runId, page, tryNo, answer.ResponseCode, waitMs);
+                    answer = await _vendor.GetPageAsync(page, tryNo, accessToken);
+                    await RecordTryAsync(conn, runId, page, tryNo, answer.ResponseCode, answer.ErrorCode, null, waitMs);
+                    lastCode = answer.ResponseCode;
 
-                    if (answer.ResponseCode != 429) break;
-                    if (tryNo > MaxRetries) break;
+                    if (answer.ResponseCode == 429)
+                    {
+                        retries++;
+                        if (retries > MaxRetries) break;
+                        continue;
+                    }
+
+                    if (answer.ResponseCode == 401 && answer.ErrorCode == "token_expired" && !refreshedForPage)
+                    {
+                        refreshedForPage = true;
+                        calls++;
+                        refreshes++;
+                        var refreshed = await _vendor.RefreshAsync();
+                        if (refreshed.ResponseCode != 200)
+                        {
+                            await RecordTryAsync(conn, runId, page, tryNo, null, null, "refused", 0);
+                            needsReconnect = true;
+                            break;
+                        }
+
+                        await RecordTryAsync(conn, runId, page, tryNo, null, null, "refreshed", 0);
+                        accessToken = refreshed.AccessToken;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                if (needsReconnect)
+                {
+                    status = "failed";
+                    message = "The vendor no longer accepts the login. Reconnect, then sync again.";
+                    break;
                 }
 
                 if (answer.ResponseCode == 429)
                 {
                     status = "failed";
                     message = $"The vendor kept answering 429 (too many requests) on page {page}. The run failed after {MaxRetries} retries.";
+                    break;
+                }
+
+                if (answer.ResponseCode == 401)
+                {
+                    status = "failed";
+                    message = refreshedForPage
+                        ? $"The vendor refused page {page} right after a fresh token. The run stopped so a person can check it."
+                        : $"The login is not allowed to see page {page}. The run stopped so a person can check it.";
                     break;
                 }
 
@@ -112,8 +168,8 @@ public class SyncService
 
                 pages++;
                 await ExecuteAsync(conn,
-                    "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls WHERE id = @id",
-                    ("pages", pages), ("calls", calls), ("id", runId));
+                    "UPDATE public.sync_runs SET pages_read = @pages, calls_used = @calls, refreshes = @refreshes WHERE id = @id",
+                    ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("id", runId));
 
                 if (answer.Items.Count < MockVendorApi.PageSize) break;
             }
@@ -126,23 +182,26 @@ public class SyncService
 
         var finishedAt = DateTime.UtcNow;
         await ExecuteAsync(conn,
-            "UPDATE public.sync_runs SET status = @status, finished_at = now(), pages_read = @pages, calls_used = @calls, message = @message WHERE id = @id",
-            ("status", status), ("pages", pages), ("calls", calls), ("message", message), ("id", runId));
+            "UPDATE public.sync_runs SET status = @status, finished_at = now(), pages_read = @pages, calls_used = @calls, refreshes = @refreshes, message = @message WHERE id = @id",
+            ("status", status), ("pages", pages), ("calls", calls), ("refreshes", refreshes), ("message", message), ("id", runId));
 
         return new SyncRun(runId, startedAt, finishedAt, status, pages, calls, message);
     }
 
-    // Saves one try, with the number of calls made today including this one
-    private static async Task RecordTryAsync(NpgsqlConnection conn, long runId, int page, int tryNo, int responseCode, int waitMs)
+    // Saves one try (or one refresh, with no response code), with the number of calls made today including this one
+    private static async Task RecordTryAsync(
+        NpgsqlConnection conn, long runId, int page, int tryNo, int? responseCode, string? errorCode, string? refreshResult, int waitMs)
     {
         await using var cmd = new NpgsqlCommand(@"
-INSERT INTO public.sync_tries (run_id, page, try_no, response_code, wait_ms, calls_today)
-VALUES (@runId, @page, @tryNo, @responseCode, @waitMs,
+INSERT INTO public.sync_tries (run_id, page, try_no, response_code, error_code, refresh_result, wait_ms, calls_today)
+VALUES (@runId, @page, @tryNo, @responseCode, @errorCode, @refreshResult, @waitMs,
         (SELECT COUNT(*) FROM public.sync_tries WHERE created_at >= date_trunc('day', now())) + 1)", conn);
         cmd.Parameters.AddWithValue("runId", runId);
         cmd.Parameters.AddWithValue("page", page);
         cmd.Parameters.AddWithValue("tryNo", tryNo);
-        cmd.Parameters.AddWithValue("responseCode", responseCode);
+        cmd.Parameters.AddWithValue("responseCode", (object?)responseCode ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("errorCode", (object?)errorCode ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("refreshResult", (object?)refreshResult ?? DBNull.Value);
         cmd.Parameters.AddWithValue("waitMs", waitMs);
         await cmd.ExecuteNonQueryAsync();
     }
